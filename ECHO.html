@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ECHO · Acoustic escape</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at top,#10232e,#050a10 75%);
+ color:#dffaff;font:14px monospace;min-height:100vh;display:grid;place-items:center}
+main{width:min(96vw,1040px);padding:18px 0}
+header,footer,nav{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+h1{font:900 30px Arial;letter-spacing:7px;margin:0}
+svg,b{color:#56f5ff}
+#hp{color:#ff627f;letter-spacing:4px;font-size:20px}
+#level{margin-right:auto;text-transform:uppercase;letter-spacing:2px}
+canvas{display:block;width:100%;margin:16px 0;border:1px solid #245265;cursor:crosshair}
+#task{margin-right:auto;color:#ffdc82}
+button,kbd{border:1px solid #345264;background:#10202d;color:white;
+ border-radius:4px;padding:5px 8px;font:inherit}
+button{cursor:pointer}
+button:hover,button[aria-pressed=true]{border-color:cyan;color:cyan}
+nav{font-size:13px;color:#9fbac9;margin-top:22px;justify-content:space-between;line-height:2}
+progress{accent-color:cyan;width:100px}
+</style>
+<main>
+<header>
+<svg width="39" height="36" viewBox="0 0 39 36" aria-hidden="true">
+<path d="M2 15v6 M9 9v18 M16 2v32 M23 8v20 M30 12v12 M37 16v4"
+ stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+<h1>ECHO</h1><span id="level"></span><span id="hp"></span>
+<b>ENERGY <progress id="energy" max="100"></progress></b><span id="stock"></span>
+</header>
+<canvas id="game" width="1840" height="1040" aria-label="ECHO stealth maze"></canvas>
+<footer>
+<span id="task"></span>
+<button id="debug">F · Physics</button><button id="pause">Esc · Pause</button>
+<button id="reset">R · Retry</button>
+</footer>
+<nav>
+<span><kbd>WASD</kbd> Move</span><span><kbd>Space</kbd> Tap echo / hold burst</span>
+<span><kbd>Shift</kbd> Run</span><span><kbd>C</kbd> Sneak</span>
+<span><kbd>Click</kbd> Decoy</span><span><kbd>E</kbd> Use</span>
+</nav>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('game'), ctx = canvas.getContext('2d');
+ctx.scale(2,2);
+const W=920, H=520, S=40, cols=23, tau=2*Math.PI;
+const cyan='#55eeff', red='#ff526e', gold='#ffd066', violet='#c196ff';
+const names=['Awakening','First contact','Broken silence'];
+
+// # wall, G glass, P player, M listener, K keycard, X exit
+const maps=[
+[
+'#######################',
+'#      #        #    X#',
+'#  ##  #   ###  #  #  #',
+'#  ##      #       #  #',
+'#      #######  ####  #',
+'####             #    #',
+'#     ###   #    #  ###',
+'#  #    #   ####      #',
+'#  ###  #     #  #### #',
+'#       #  #  #     # #',
+'#  P  ###  #     K    #',
+'#          #          #',
+'#######################'
+],[
+'#######################',
+'#  K    #        #   X#',
+'#  ###  #  ####  # #  #',
+'#    #     #       #  #',
+'###  ####  #  ######  #',
+'#       #     #       #',
+'#  ###     M     ###  #',
+'#    #  #######  #    #',
+'###  #     #     #  ###',
+'#    ####  #  ####    #',
+'#  P    #      M   #  #',
+'#          #       #  #',
+'#######################'
+],[
+'#######################',
+'#   K #          #   X#',
+'#     #  ######  #    #',
+'###GG##  #    #  ##GG##',
+'#        #    #       #',
+'#  ####     M    ###  #',
+'#     #  ######    #  #',
+'####     #    ###  #  #',
+'#     #  #    #       #',
+'#  ####  #    #  #### #',
+'#  P  #     M    #    #',
+'#        #    #       #',
+'#######################'
+]];
+// Short synthesized effects. Browser audio starts only on a user gesture.
+let audio;
+function enableAudio(){
+  if(!window.AudioContext) return;
+  audio ??= new AudioContext();
+  if(audio.state==='suspended') audio.resume();
+}
+function ping(hz){
+  if(!audio) return;
+  const t=audio.currentTime, osc=audio.createOscillator(), gain=audio.createGain();
+  osc.frequency.value=hz;
+  gain.gain.setValueAtTime(.04,t);
+  gain.gain.exponentialRampToValueAtTime(.0001,t+.42);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(t); osc.stop(t+.43);
+}
+
+const held = new Set();
+const cell=(x,y)=>Math.floor(y/S)*cols+Math.floor(x/S);
+const tile=o=>cell(o.x,o.y);
+const center=i=>({x:(i%cols+.5)*S,y:(Math.floor(i/cols)+.5)*S});
+const distance=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const dirs=[1,-1,cols,-cols];
+let level,grid,light,player,key,exit,enemies,waves,bodies,state;
+let time,charge,footstep,notice,until,debug=false;
+function solid(i){return grid[i]==='#'||grid[i]==='G'}
+function message(text){notice=text;until=time+1.8}
+
+function load(n){
+  level=n;
+  grid=maps[n].join('').split('');
+  light=grid.map(()=>0);
+  player={...center(grid.indexOf('P')),r:10,hp:3,energy:100,ammo:5,
+          hasKey:false,safe:0};
+  key=center(grid.indexOf('K'));
+  exit=center(grid.indexOf('X'));
+  enemies=[];
+  grid.forEach((v,i)=>{if(v==='M') enemies.push(new Listener(i))});
+  waves=[]; bodies=[]; held.clear();
+  time=footstep=until=0; charge=null; state='survey';
+  $('level').textContent='0'+(n+1)+' / '+names[n];
+}
+
+// Resolve overlapping circles against nearby rectangles along the contact normal.
+// Restitution 0 slides. A positive value reflects the normal velocity.
+function move(o,dt,restitution=0){
+  o.x+=o.vx*dt; o.y+=o.vy*dt;
+  let hit=false;
+  const i=tile(o);
+  for(const row of [-cols,0,cols]) for(const col of [-1,0,1]){
+    const j=i+row+col;
+    if(!solid(j)) continue;
+    const x=j%cols*S, y=Math.floor(j/cols)*S;
+    const dx=o.x-clamp(o.x,x,x+S), dy=o.y-clamp(o.y,y,y+S);
+    const d=Math.hypot(dx,dy);
+    if(d>=o.r || !d) continue;
+    const nx=dx/d, ny=dy/d, speed=o.vx*nx+o.vy*ny;
+    o.x+=nx*(o.r-d); o.y+=ny*(o.r-d);
+    if(speed<0){
+      o.vx-=(1+restitution)*speed*nx;
+      o.vy-=(1+restitution)*speed*ny;
+      hit=true;
+    }
+  }
+  return hit;
+}
+
+// A breadth-first search gives listeners a short route to the sound source.
+function route(start,end){
+  const queue=[start], parent=new Map([[start,null]]);
+  for(const i of queue){
+    if(i===end) break;
+    for(const d of dirs){
+      const j=i+d;
+      if(!solid(j) && !parent.has(j)){
+        parent.set(j,i); queue.push(j);
+      }
+    }
+  }
+  const path=[];
+  if(parent.has(end)) for(let i=end;i!==start;i=parent.get(i)) path.push(i);
+  return path.reverse();
+}
+
+class Listener{
+  constructor(i){
+    Object.assign(this,center(i),{r:12,path:[],alert:0,stun:0,wait:0});
+  }
+  hear(w){
+    this.alert=time+5;
+    this.path=route(tile(this),w.origin);
+    if(!this.path.length) this.wait=time+.6;
+    if(w.burst && w.range-w.left<160) this.stun=time+2;
+  }
+  update(dt){
+    if(time<this.stun) return;
+    const i=tile(this);
+    if(!this.path.length && time>this.wait){
+      const options=dirs.map(d=>i+d).filter(j=>!solid(j));
+      this.path.push(options[Math.floor(Math.random()*options.length)]);
+    }
+    if(this.path.length){
+      const target=center(this.path[0]), d=distance(this,target);
+      const speed=time<this.alert?103:54;
+      if(d<=speed*dt){
+        Object.assign(this,target); this.path.shift(); this.wait=time+.5;
+      }else{
+        this.vx=(target.x-this.x)*speed/d;
+        this.vy=(target.y-this.y)*speed/d;
+        move(this,dt);
+      }
+    }
+    if(time>=player.safe && distance(this,player)<this.r+player.r){
+      player.hp--; player.safe=time+2; this.stun=time+1;
+      pulse(player,115,red);
+      if(!player.hp) state='lost';
+    }
+  }
+}
+
+// A pulse owns a fixed source and one hearing event per enemy.
+// Short steps prevent rays from crossing a whole wall in one tick.
+function pulse(source,range,color=cyan,burst=false){
+  if(range>200 || color===red) ping(color===red?90:burst?180:color===gold?880:540);
+  const count=range>200?480:96, rays=[];
+  for(let i=0;i<count;i++){
+    const angle=tau*i/count;
+    rays.push({x:source.x,y:source.y,dx:Math.cos(angle),dy:Math.sin(angle),power:1});
+  }
+  waves.push({origin:tile(source),range,left:range,color,burst,rays,heard:new Set()});
+}
+function advance(w,dt){
+  const step=Math.min(w.left,480*dt);
+  w.left-=step;
+  for(const r of w.rays){
+    if(r.power<.3) continue;
+    // Test axes separately so the wall determines the reflection direction.
+    for(const axis of ['x','y']){
+      const v='d'+axis;
+      r[axis]+=r[v]*step;
+      const j=tile(r);
+      light[j]=Math.max(light[j],time+3*r.power);
+      if(!solid(j)) continue;
+      if(grid[j]==='G' && w.burst && w.range-w.left<240){
+        shatter(j);
+      }else{
+        r[axis]-=r[v]*step;
+        r[v]*=-1; r.power*=.7;
+      }
+    }
+    for(const enemy of enemies){
+      if(!w.heard.has(enemy) && distance(enemy,r)<enemy.r){
+        w.heard.add(enemy); enemy.hear(w);
+      }
+    }
+  }
+  return w.left>0;
+}
+
+// Each broken tile becomes 25 independent fragments.
+function shatter(i){
+  grid[i]=' ';
+  const p=center(i);
+  for(let a=-2;a<=2;a++) for(let b=-2;b<=2;b++){
+    bodies.push({x:p.x+a*7,y:p.y+b*7,r:3,vx:a*85+Math.random()*40-20,
+      vy:b*85+Math.random()*40-20,life:1.4,decoy:false});
+  }
+  pulse(p,260,violet);
+}
+function updateBody(o,dt){
+  o.life-=dt;
+  if(move(o,dt,o.decoy ? .86 : .63) && o.decoy) pulse(o,245,gold);
+  return o.life>0;
+}
+
+function interact(){
+  const near=o=>distance(o,player)<36;
+  if(!player.hasKey && near(key)){
+    player.hasKey=true; message('Keycard acquired. Find the green exit.');
+  }else if(near(exit)){
+    if(!player.hasKey) message('Exit locked. Find the gold keycard.');
+    else if(level===maps.length-1) state='won';
+    else load(level+1);
+  }else message('Move closer to the keycard or exit.');
+}
+
+function update(dt){
+  if(state!=='play') return;
+  time+=dt;
+  const p=player;
+  p.energy=Math.min(100,p.energy+dt*8);
+  const x=Number(held.has('d'))-Number(held.has('a'));
+  const y=Number(held.has('s'))-Number(held.has('w'));
+  const speed=held.has('c')?65:held.has('shift')?215:133;
+  const scale=speed/(Math.hypot(x,y)||1);
+  p.vx=x*scale; p.vy=y*scale;
+  const hit=move(p,dt);
+  if((x||y) && time>=footstep){
+    pulse(p,hit?105:speed===65?25:speed===215?155:64);
+    footstep=time+.34;
+  }
+  bodies=bodies.filter(o=>updateBody(o,dt));
+  // Keep pulses created by shattering glass during the current tick.
+  const active=waves; waves=[];
+  for(const w of active) if(advance(w,dt)) waves.push(w);
+  for(const enemy of enemies) enemy.update(dt);
+}
+
+function pause(){
+  if(state==='play') state='paused';
+  else if(state==='paused') state='play';
+  held.clear(); charge=null;
+}
+function toggleDebug(){
+  debug=!debug; $('debug').setAttribute('aria-pressed',debug);
+}
+$('pause').onclick=pause;
+$('debug').onclick=toggleDebug;
+$('reset').onclick=()=>load(level);
+window.onblur=()=>{if(state==='play') pause()};
+window.onkeydown=e=>{
+  const k=e.key.toLowerCase();
+  if(k===' ') e.preventDefault();
+  if(e.repeat || e.metaKey || e.altKey || e.ctrlKey) return;
+  enableAudio();
+  if(k==='escape') return pause();
+  if(k==='f') return toggleDebug();
+  if(k==='r') return load(level);
+  if(k==='enter' && ['won','lost'].includes(state)) return load(state==='won'?0:level);
+  if(!['w','a','s','d','shift','c',' ','e'].includes(k)) return;
+  if(state==='survey') state='play';
+  if(state!=='play') return;
+  held.add(k);
+  if(k===' ') charge=time;
+  if(k==='e') interact();
+};
+window.onkeyup=e=>{
+  const k=e.key.toLowerCase();
+  held.delete(k);
+  if(k!==' ' || charge===null || state!=='play') return;
+  const burst=time-charge>=1.2, cost=burst?50:15;
+  charge=null;
+  if(player.energy<cost) return message('Low energy. Wait for recharge.');
+  player.energy-=cost;
+  pulse(player,burst?600:340,burst?violet:cyan,burst);
+};
+canvas.onpointerdown=e=>{
+  enableAudio();
+  if(state==='survey') state='play';
+  if(state!=='play' || !player.ammo) return;
+  const rect=canvas.getBoundingClientRect();
+  const x=(e.clientX-rect.left)*W/rect.width-player.x;
+  const y=(e.clientY-rect.top)*H/rect.height-player.y;
+  if(!x && !y) return;
+  const speed=410/Math.hypot(x,y);
+  player.ammo--;
+  bodies.push({x:player.x,y:player.y,r:5,vx:x*speed,vy:y*speed,life:2.6,decoy:true});
+};
+
+// Rendering uses the same tile map as the physics engine.
+function ring(o,r,color,fill=false){
+  ctx.beginPath(); ctx.arc(o.x,o.y,r,0,tau);
+  ctx.strokeStyle=ctx.fillStyle=color;
+  if(fill) ctx.fill(); else ctx.stroke();
+}
+function label(text,x,y,color,size=13){
+  ctx.fillStyle=color; ctx.font='bold '+size+'px monospace';
+  ctx.textAlign='center'; ctx.fillText(text,x,y);
+}
+function draw(){
+  const p=player, survey=state==='survey';
+  const visibility=i=>debug||survey?1:clamp(light[i]-time,0,1);
+  ctx.fillStyle='#050e17';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#183140';
+  for(let x=0;x<W;x+=20) for(let y=0;y<H;y+=20) ctx.fillRect(x,y,1.5,1.5);
+  const halo=ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,175);
+  halo.addColorStop(0,'#1defff38');halo.addColorStop(1,'#1defff00');
+  ctx.fillStyle=halo;ctx.fillRect(0,0,W,H);
+  if(survey) for(const r of [45,85,125]) ring(p,r,'#4eefff55');
+
+  for(let i=0;i<grid.length;i++){
+    if(!solid(i)) continue;
+    const x=i%cols*S,y=Math.floor(i/cols)*S;
+    const glass=grid[i]==='G';
+    ctx.globalAlpha=Math.max(visibility(i),clamp((78-distance(center(i),p))/55,0,1));
+    if(!ctx.globalAlpha) continue;
+    ctx.fillStyle=glass?'#493869':'#102c3b';
+    ctx.fillRect(x,y,S,S);
+    ctx.strokeStyle=glass?violet:'#206277';
+    ctx.beginPath();
+    for(let j=0;j<S;j+=10){
+      ctx.moveTo(x+j,y);ctx.lineTo(x,y+j);
+      ctx.moveTo(x+S,y+j);ctx.lineTo(x+j,y+S);
+    }
+    ctx.stroke();
+    ctx.fillStyle=glass?violet:'#66e2f5';
+    if(!solid(i-1)) ctx.fillRect(x,y,2,S);
+    if(!solid(i+1)) ctx.fillRect(x+S-2,y,2,S);
+    if(!solid(i-cols)) ctx.fillRect(x,y,S,2);
+    if(!solid(i+cols)) ctx.fillRect(x,y+S-2,S,2);
+    if(debug) ctx.strokeRect(x,y,S,S);
+  }
+  ctx.globalAlpha=1;
+  for(const w of waves){
+    ctx.fillStyle=w.color;
+    for(const r of w.rays){
+      if(r.power<.3) continue;
+      ctx.globalAlpha=r.power*Math.min(1,w.left/60);
+      ctx.fillRect(r.x,r.y,2,2);
+    }
+  }
+  for(const o of bodies){
+    ctx.globalAlpha=Math.min(1,o.life*2);
+    ctx.fillStyle=o.decoy?gold:violet;
+    ctx.fillRect(o.x-o.r,o.y-o.r,2*o.r,2*o.r);
+  }
+  function marker(o,color,text,symbol){
+    ctx.globalAlpha=distance(o,p)<65?1:visibility(tile(o));
+    if(!ctx.globalAlpha) return;
+    ctx.shadowBlur=14;ctx.shadowColor=color;
+    ring(o,16,color);
+    label(symbol,o.x,o.y+6,color,19);
+    ctx.shadowBlur=0;
+    label(text,o.x,o.y+31,color,11);
+    if(debug && o.path){
+      for(const j of o.path) ring(center(j),3,red,true);
+      ring(o,o.r,'white');
+    }
+  }
+  if(!p.hasKey) marker(key,gold,'KEYCARD','K');
+  marker(exit,'#66ffb6','EXIT','↗');
+  for(const e of enemies){
+    marker(e,red,time<e.stun?'STUN':time<e.alert?'ALERT':'LISTENER','◆');
+  }
+  ctx.globalAlpha=1;
+  ctx.shadowBlur=22;ctx.shadowColor=cyan;
+  ring(p,p.r,time<p.safe?red:'white',true);
+  ctx.shadowBlur=0;ring(p,16,cyan);
+  if(charge!==null){
+    const t=Math.min(1,(time-charge)/1.2);
+    ring(p,20+15*t,violet);
+    label(t===1?'RELEASE':Math.floor(t*100)+'%',p.x,p.y-40,violet);
+  }
+  if(['paused','lost','won'].includes(state)){
+    ctx.fillStyle='#030a13dc';ctx.fillRect(0,0,W,H);
+    label({paused:'PAUSED',lost:'SIGNAL LOST',won:'ESCAPED'}[state],460,250,cyan,34);
+    label(state==='paused'?'Esc to resume':'Enter to play again',460,290,'white');
+  }
+  $('hp').textContent='♥'.repeat(p.hp)+'♡'.repeat(3-p.hp);
+  $('stock').textContent='DECOYS × '+p.ammo;
+  $('energy').value=p.energy;
+  $('pause').textContent=state==='paused'?'Esc · Resume':'Esc · Pause';
+  $('task').textContent=survey?'Memorize the map. Move to begin.':
+    time<until?notice:level===2 && grid.includes('G')?'Hold Space 1.2s near purple glass, then release.':
+    p.hasKey?'Press E at the green exit.':'Find the gold keycard and press E.';
+}
+
+// Fixed physics steps keep movement independent of screen refresh rate.
+let last=0, accumulator=0;
+function frame(now){
+  accumulator+=Math.min((now-last)/1000,.08); last=now;
+  while(accumulator>=1/120){
+    update(1/120); accumulator-=1/120;
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+load(0);
+requestAnimationFrame(frame);
+</script>
+</html>
